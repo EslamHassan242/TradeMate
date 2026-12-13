@@ -1,0 +1,227 @@
+name: release-manifest
+
+# بيشتغل لما ينشر Release جديد (أو يدوي من Actions)، وبيكتب ملف واحد ثابت في جذر الريبو:
+# version.json — ده اللي «فحص تحديث» جوه TradeMate بيقراه.
+# اسم الملف ما بيتغيّرش أبدًا، عشان اللينك اللي في إعدادات البرنامج يفضل شغّال للأبد.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "التاج المطلوب توليد الملف له (مثال: v8.40)"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-manifest
+  cancel-in-progress: false
+
+jobs:
+  # إصدار تجريبي (prerelease) عمره ما يحدّث فيد العملاء — بيعدّي ويسجّل سبب
+  prerelease-skip:
+    name: إصدار تجريبي — مفيش تحديث للفيد
+    if: github.event_name == 'release' && github.event.release.prerelease
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: تسجيل التخطّي
+        run: |
+          echo "::notice title=إصدار تجريبي::الإصدار ${{ github.event.release.tag_name }} معلّم كـprerelease، فالفيد ما اتغيّرش. لو قصدك تنشره للعملاء، شيل علامة prerelease من الـRelease وشغّل الوركفلو تاني."
+          echo "### إصدار تجريبي — الفيد ما اتغيّرش" >> "$GITHUB_STEP_SUMMARY"
+          echo "التاج: ${{ github.event.release.tag_name }}" >> "$GITHUB_STEP_SUMMARY"
+
+  manifest:
+    name: كتابة version.json
+    if: github.event_name != 'release' || !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: قراءة الريبو
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+
+      - name: تجهيز رقم الإصدار من التاج
+        id: tag
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          MANUAL_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${RELEASE_TAG:-}"
+          if [ -z "$TAG" ]; then TAG="${MANUAL_TAG:-}"; fi
+          if [ -z "$TAG" ]; then
+            echo "::error title=مفيش تاج::الوركفلو محتاج Release منشور، أو تاج تكتبه بإيدك من Run workflow."
+            exit 1
+          fi
+          VERSION="${TAG#[vV]}"
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+(\.[0-9]+)+$'; then
+            echo "::error title=تاج غير مفهوم::التاج '$TAG' مش على شكل v8.40."
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "الإصدار: $VERSION (من التاج $TAG)"
+
+      - name: فحص إن الإصدار مش تجريبي ولا مسودة
+        id: flags
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REL_PRE: ${{ github.event.release.prerelease }}
+          REL_DRAFT: ${{ github.event.release.draft }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "release" ]; then
+            PRE="${REL_PRE:-false}"; DRAFT="${REL_DRAFT:-false}"
+          else
+            # التشغيل اليدوي: نسأل GitHub عن التاج المطلوب، لأن مفيش Release في الحدث
+            gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease,isDraft > rel.json
+            PRE=$(jq -r '.isPrerelease // false' rel.json)
+            DRAFT=$(jq -r '.isDraft // false' rel.json)
+          fi
+          if [ "$DRAFT" = "true" ]; then
+            echo "::error title=الإصدار مسودة::الإصدار $TAG لسه مسودة مش منشور، فمينفعش يبقى في فيد التحديث. انشره الأول (Publish release) وبعدين شغّل الوركفلو."
+            exit 1
+          fi
+          if [ "$PRE" = "true" ]; then
+            echo "::error title=إصدار تجريبي::الإصدار $TAG معلّم كـprerelease، والفيد مش بيتحدّث من إصدار تجريبي. لو قصدك تنشره للعملاء، شيل علامة prerelease من الـRelease وبعدين شغّل الوركفلو."
+            exit 1
+          fi
+          echo "الإصدار $TAG منشور وعادي (مش مسودة ومش prerelease)."
+
+      - name: منع رجوع الفيد لإصدار أقدم
+        id: guard
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ ! -f version.json ]; then
+            echo "مفيش version.json قبل كده — أول نشر."
+            echo "previous=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          PREV=$(jq -r '.version // ""' version.json 2>/dev/null || echo "")
+          if [ -z "$PREV" ]; then
+            echo "::error title=version.json مش مقروء::الملف الموجود في الريبو مش فيه رقم إصدار، فمش عارفين الإصدار المنشور إيه. صلّحه بإيدك (لازم يكون فيه \"version\") وبعدين شغّل الوركفلو."
+            exit 1
+          fi
+          PREV_SHA=$(jq -r '.sha256 // ""' version.json 2>/dev/null || echo "")
+          NEWER=$(printf '%s\n%s\n' "$PREV" "$VERSION" | sort -V | tail -1)
+          if [ "$PREV" != "$VERSION" ] && [ "$NEWER" != "$VERSION" ]; then
+            echo "::error title=الإصدار أقدم::الإصدار $VERSION أقدم من $PREV اللي منشور بالفعل، فالفيد مش بيرجع لورا. لو ده إصدار جديد فعلًا، زوّد رقمه."
+            exit 1
+          fi
+          echo "previous=$PREV" >> "$GITHUB_OUTPUT"
+          echo "previousSha=$PREV_SHA" >> "$GITHUB_OUTPUT"
+          echo "الإصدار المنشور قبل كده: $PREV — الجديد: $VERSION"
+
+      - name: التأكد إن الـRelease فيه ملف .exe واحد
+        id: asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '[.assets[] | select(.name | test("\\.exe$"; "i"))] | {count: length, name: (.[0].name // ""), url: (.[0].browser_download_url // "")}' > asset.json
+          COUNT=$(jq -r '.count' asset.json)
+          if [ "$COUNT" -eq 0 ]; then
+            echo "::error title=مفيش ملف .exe::الإصدار $TAG مالوش أي ملف .exe. ارفع الملف على الـRelease، وبعدين شغّل الوركفلو تاني من Run workflow."
+            exit 1
+          fi
+          if [ "$COUNT" -gt 1 ]; then
+            echo "::error title=أكتر من ملف .exe::الإصدار $TAG فيه $COUNT ملفات .exe. سيب ملف واحد بس عشان الملف ما يبقاش غامض."
+            exit 1
+          fi
+          NAME=$(jq -r '.name' asset.json)
+          URL=$(jq -r '.url' asset.json)
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "الملف: $NAME"
+
+      - name: تنزيل الملف وحساب البصمة والحجم
+        id: hash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          NAME: ${{ steps.asset.outputs.name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$NAME" --dir dist --clobber
+          if [ ! -f "dist/$NAME" ]; then
+            echo "::error title=التنزيل فشل::الملف $NAME ما اتنزّلش من الـRelease."
+            exit 1
+          fi
+          SIZE=$(stat -c %s "dist/$NAME")
+          SHA=$(sha256sum "dist/$NAME" | awk '{print $1}')
+          if [ "$SIZE" -lt 1000000 ]; then
+            echo "::error title=الملف صغير أوي::حجم $NAME هو $SIZE بايت — ده مش برنامج كامل، ارفع الملف الصح."
+            exit 1
+          fi
+          echo "size=$SIZE" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
+          echo "الحجم: $SIZE بايت"
+          echo "البصمة: $SHA"
+
+      - name: كتابة version.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          VERSION: ${{ steps.tag.outputs.version }}
+          NAME: ${{ steps.asset.outputs.name }}
+          URL: ${{ steps.asset.outputs.url }}
+          SHA: ${{ steps.hash.outputs.sha256 }}
+          SIZE: ${{ steps.hash.outputs.size }}
+          PREV: ${{ steps.guard.outputs.previous }}
+          PREV_SHA: ${{ steps.guard.outputs.previousSha }}
+        run: |
+          set -euo pipefail
+          if [ "$PREV" = "$VERSION" ]; then
+            if [ "$PREV_SHA" = "$SHA" ]; then
+              echo "::notice title=مفيش تغيير::الإصدار $VERSION منشور بالفعل بنفس بصمة الملف، فمفيش حاجة اتغيّرت والفيد سايب زي ما هو."
+              exit 0
+            fi
+            echo "::error title=نفس الإصدار بملف مختلف::الإصدار $VERSION منشور ببصمة $PREV_SHA، والملف المرفوع بصمته $SHA. لازم تزوّد رقم الإصدار (مثال $VERSION.1 أو الرقم اللي بعده) وتنشره من جديد."
+            exit 1
+          fi
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq '.body // ""' > notes.txt
+          jq -n \
+            --arg version "$VERSION" \
+            --arg url "$URL" \
+            --rawfile notes notes.txt \
+            --arg sha256 "$SHA" \
+            --argjson size "$SIZE" \
+            --arg file "$NAME" \
+            '{version: $version, url: $url, notes: $notes, sha256: $sha256, size: $size, file: $file}' > version.json
+          echo "---- version.json ----"
+          cat version.json
+          {
+            echo "### version.json اتكتب"
+            echo '```json'
+            cat version.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: رفع version.json على الريبو
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add version.json
+          if git diff --cached --quiet; then
+            echo "version.json محدّث بالفعل — مفيش حاجة تترفع."
+            exit 0
+          fi
+          git commit -m "release $VERSION: version.json"
+          git push origin "HEAD:${{ github.event.repository.default_branch }}"
+          echo "اترفع على ${{ github.event.repository.default_branch }}"
