@@ -118,8 +118,10 @@ jobs:
             echo "::error title=الإصدار أقدم::الإصدار $VERSION أقدم من $PREV اللي منشور بالفعل، فالفيد مش بيرجع لورا. لو ده إصدار جديد فعلًا، زوّد رقمه."
             exit 1
           fi
+          PREV_URL=$(jq -r '.url // ""' version.json 2>/dev/null || echo "")
           echo "previous=$PREV" >> "$GITHUB_OUTPUT"
           echo "previousSha=$PREV_SHA" >> "$GITHUB_OUTPUT"
+          echo "previousUrl=$PREV_URL" >> "$GITHUB_OUTPUT"
           echo "الإصدار المنشور قبل كده: $PREV — الجديد: $VERSION"
 
       - name: التأكد إن الـRelease فيه ملف .exe واحد
@@ -130,7 +132,7 @@ jobs:
         run: |
           set -euo pipefail
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
-            --jq '[.assets[] | select(.name | test("\\.exe$"; "i"))] | {count: length, name: (.[0].name // ""), url: (.[0].browser_download_url // "")}' > asset.json
+            --jq '[.assets[] | select(.name | test("\\.exe$"; "i"))] | {count: length, name: (.[0].name // "")}' > asset.json
           COUNT=$(jq -r '.count' asset.json)
           if [ "$COUNT" -eq 0 ]; then
             echo "::error title=مفيش ملف .exe::الإصدار $TAG مالوش أي ملف .exe. ارفع الملف على الـRelease، وبعدين شغّل الوركفلو تاني من Run workflow."
@@ -141,7 +143,13 @@ jobs:
             exit 1
           fi
           NAME=$(jq -r '.name' asset.json)
-          URL=$(jq -r '.url' asset.json)
+          if [ -z "$NAME" ] || [ "$NAME" = "null" ]; then
+            echo "::error title=اسم الملف مش مقروء::الوركفلو مش عارف يقرا اسم ملف الـexe من الـRelease."
+            exit 1
+          fi
+          # لينك التحميل بيتبني من التاج واسم الملف. gh release view مش بيرجّع browser_download_url،
+          # وده اللي كان بيسيب الخانة فاضية في version.json.
+          URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${NAME}"
           echo "name=$NAME" >> "$GITHUB_OUTPUT"
           echo "url=$URL" >> "$GITHUB_OUTPUT"
           echo "الملف: $NAME"
@@ -182,15 +190,23 @@ jobs:
           SIZE: ${{ steps.hash.outputs.size }}
           PREV: ${{ steps.guard.outputs.previous }}
           PREV_SHA: ${{ steps.guard.outputs.previousSha }}
+          PREV_URL: ${{ steps.guard.outputs.previousUrl }}
         run: |
           set -euo pipefail
-          if [ "$PREV" = "$VERSION" ]; then
-            if [ "$PREV_SHA" = "$SHA" ]; then
-              echo "::notice title=مفيش تغيير::الإصدار $VERSION منشور بالفعل بنفس بصمة الملف، فمفيش حاجة اتغيّرت والفيد سايب زي ما هو."
-              exit 0
-            fi
+          if [ -z "$URL" ] || [ "${URL#https://}" = "$URL" ]; then
+            echo "::error title=لينك التحميل مش مظبوط::الوركفلو طلع لينك فاضي أو مش https، فمش هيكتب version.json. اتأكد إن الـRelease فيه ملف .exe واحد واسمه واضح."
+            exit 1
+          fi
+          if [ "$PREV" = "$VERSION" ] && [ "$PREV_SHA" = "$SHA" ] && [ "$PREV_URL" = "$URL" ]; then
+            echo "::notice title=مفيش تغيير::الإصدار $VERSION منشور بالفعل بنفس الملف ونفس اللينك، فمفيش حاجة اتغيّرت والفيد سايب زي ما هو."
+            exit 0
+          fi
+          if [ "$PREV" = "$VERSION" ] && [ "$PREV_SHA" != "$SHA" ]; then
             echo "::error title=نفس الإصدار بملف مختلف::الإصدار $VERSION منشور ببصمة $PREV_SHA، والملف المرفوع بصمته $SHA. لازم تزوّد رقم الإصدار (مثال $VERSION.1 أو الرقم اللي بعده) وتنشره من جديد."
             exit 1
+          fi
+          if [ "$PREV" = "$VERSION" ] && [ "$PREV_URL" != "$URL" ]; then
+            echo "::notice title=تصليح الفيد::نفس الإصدار ونفس الملف، بس لينك التحميل اتصلّح، فهيتم إعادة كتابة version.json."
           fi
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq '.body // ""' > notes.txt
           jq -n \
