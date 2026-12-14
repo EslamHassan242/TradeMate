@@ -1,8 +1,8 @@
 {
-  "version": "8.41",
-  "url": "https://github.com/EslamHassan242/TradeMateReleases/releases/download/v8.41/TradeMate-8.41.exe",
+  "version": "8.52",
+  "url": "https://github.com/EslamHassan242/TradeMateReleases/releases/download/8.52/TradeMate-8.52.exe",
   "notes": "\n",
-  "sha256": "c1d3e1eb34f2e95394f0a63d6e7bcd684136408df6476b5555863eb12ec92813",
-  "size": 74472454,
-  "file": "TradeMate-8.41.exe"
+  "sha256": "9c8df132d64212eabd7ad2ced31d43b2d487929d168d3de9ba8b6c897511a2a8",
+  "size": 74499983,
+  "file": "TradeMate-8.52.exe"
 }
